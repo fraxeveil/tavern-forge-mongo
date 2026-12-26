@@ -93,6 +93,23 @@ async function upsertMany(coll, docs) {
   return (r.upsertedCount || 0) + (r.modifiedCount || 0) + (r.matchedCount || 0);
 }
 
+function uriDiag(u) {
+  if (!u) return { present: false };
+  const m = u.match(/^([a-z0-9+]+):\/\/([^@]*)@(.*)$/i);
+  let username = "", passwordLength = 0, host = "", hasDbPath = false;
+  if (m) {
+    const ui = m[2];
+    const ci = ui.indexOf(":");
+    username = ci >= 0 ? ui.slice(0, ci) : ui;
+    passwordLength = ci >= 0 ? ui.length - ci - 1 : 0;
+    const rest = m[3];
+    const slash = rest.indexOf("/");
+    host = slash >= 0 ? rest.slice(0, slash) : rest;
+    hasDbPath = slash > 0;
+  }
+  return { present: true, length: u.length, startsSrv: /^mongodb\+srv:\/\//i.test(u), hasCredentials: !!m, username, passwordLength, host, hasDbPath, hasNewline: /[\r\n]/.test(u), hasSpace: /\s/.test(u) };
+}
+
 async function handler(req, res) {
   try {
     if (req.method === "OPTIONS") { cors(res); res.statusCode = 204; res.end(); return; }
@@ -105,6 +122,27 @@ async function handler(req, res) {
       const db = await getDb();
       await db.command({ ping: 1 });
       return send(res, 200, { ok: true, db: "connected", service: "tavern-forge-mongo", ts: Date.now() });
+    }
+
+    if (route === "envcheck" && req.method === "GET") {
+      const uri = process.env.MONGODB_URI || "";
+      const allowed = (process.env.ALLOWED_UIDS || "").split(",").map((s) => s.trim()).filter(Boolean);
+      const out = { ok: true, uri: uriDiag(uri), allowed: { count: allowed.length, items: allowed.map((x) => ({ length: x.length, prefix6: x.slice(0, 6) })) } };
+      const h = req.headers.authorization || "";
+      const tok = h.indexOf("Bearer ") === 0 ? h.slice(7) : "";
+      if (tok) {
+        try {
+          const r = await fetch("https://oauth2.googleapis.com/tokeninfo?id_token=" + encodeURIComponent(tok));
+          out.tokeninfo = { status: r.status };
+          if (r.ok) {
+            const j = await r.json();
+            out.tokeninfo.subLength = (j.sub || "").length;
+            out.tokeninfo.subPrefix6 = (j.sub || "").slice(0, 6);
+            out.tokeninfo.inAllowed = allowed.indexOf(j.sub) !== -1;
+          }
+        } catch (e) { out.tokeninfo = { error: String((e && e.message) || e) }; }
+      }
+      return send(res, 200, out);
     }
 
     const uid = await authUid(req);

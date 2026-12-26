@@ -87,11 +87,11 @@ async function verifyFirebaseToken(token) {
   if (payload.iat && payload.iat > now + 300) return null;
   if (!/^https:\/\/securetoken\.google\.com\/.+/.test(payload.iss || "")) return null;
   if (!certsCache || certsCache.expiresAt < Date.now()) {
-    const r = await fetch("https://www.googleapis.com/oauth2/v3/certs");
+    const r = await fetch("https://www.googleapis.com/robot/v1/metadata/x509/securetoken.google.com");
     if (!r.ok) return null;
     const j = await r.json();
     const map = new Map();
-    for (const k of j.keys) { try { map.set(k.kid, crypto.createPublicKey({ key: k, format: "jwk" })); } catch (e) {} }
+    for (const kid of Object.keys(j)) { try { map.set(kid, new crypto.X509Certificate(j[kid]).publicKey); } catch (e) {} }
     const cc = r.headers.get("cache-control") || "";
     const m = cc.match(/max-age=(\d+)/);
     certsCache = { keys: map, expiresAt: Date.now() + (m ? parseInt(m[1], 10) * 1000 : 3600e3) };

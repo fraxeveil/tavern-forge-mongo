@@ -11,6 +11,8 @@
 // Deploy: repo root = this file at api/index.js + package.json + vercel.json.
 const { MongoClient } = require("mongodb");
 const crypto = require("crypto");
+const dnsP = require("dns").promises;
+const tls = require("tls");
 
 const DB_NAME = process.env.TF_DB_NAME || "tavernforge";
 const DROP_KEYS = new Set(["photoBlob", "image", "img", "sceneImage", "imageData", "dataUrl", "thumb", "thumbWebp"]);
@@ -124,6 +126,30 @@ function uriDiag(u) {
   return { present: true, length: u.length, startsSrv: /^mongodb\+srv:\/\//i.test(u), hasCredentials: !!m, username, passwordLength, host, hasDbPath, hasNewline: /[\r\n]/.test(u), hasSpace: /\s/.test(u) };
 }
 
+async function mongoProbe() {
+  const uri = process.env.MONGODB_URI || "";
+  const m = uri.match(/^mongodb\+srv:\/\/([^@]*)@([^/?]+)/i);
+  if (!m) return { stage: "no-uri-match" };
+  const host = m[2];
+  let srvs;
+  try { srvs = await dnsP.resolveSrv("_mongodb._tcp." + host); } catch (e) { return { stage: "srv-dns-failed", host, error: String((e && e.code) || (e && e.message) || e) }; }
+  if (!srvs || !srvs.length) return { stage: "srv-empty", host };
+  const target = srvs[0];
+  return await new Promise((resolve) => {
+    let done = false;
+    const finish = (o) => { if (!done) { done = true; resolve(o); } };
+    const sock = tls.connect({ host: target.name, port: target.port || 27017, servername: host, timeout: 8000 }, () => {
+      try {
+        const cert = sock.getPeerCertificate();
+        finish({ stage: "tls-ok", host, target: target.name, authorized: sock.authorized, protocol: sock.getProtocol(), certCN: cert && cert.subject && cert.subject.CN });
+      } catch (e) { finish({ stage: "tls-ok-nocert", host, target: target.name }); }
+      try { sock.end(); } catch (e) {}
+    });
+    sock.on("error", (e) => finish({ stage: "tls-error", host, target: target.name, code: e.code, message: String(e.message).slice(0, 220) }));
+    sock.on("timeout", () => { try { sock.destroy(); } catch (e) {} finish({ stage: "timeout", host, target: target.name }); });
+  });
+}
+
 async function handler(req, res) {
   try {
     if (req.method === "OPTIONS") { cors(res); res.statusCode = 204; res.end(); return; }
@@ -150,6 +176,7 @@ async function handler(req, res) {
           out.authCheck = { verified: !!sub, subLength: sub ? sub.length : 0, subPrefix6: sub ? sub.slice(0, 6) : "", inAllowed: sub ? allowed.indexOf(sub) !== -1 : false };
         } catch (e) { out.authCheck = { error: String((e && e.message) || e) }; }
       }
+      out.mongoProbe = await mongoProbe().catch((e) => ({ stage: "probe-threw", error: String((e && e.message) || e) }));
       return send(res, 200, out);
     }
 

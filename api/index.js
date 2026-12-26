@@ -6,11 +6,11 @@
 // Env (set in Vercel, never in code):
 //   MONGODB_URI    mongodb+srv://... connection string from Atlas
 //   ALLOWED_UIDS   comma-separated Firebase UIDs allowed to call (just his)
+//   FIREBASE_API_KEY  optional override for the embedded public web key
 //   TF_DB_NAME     optional, default "tavernforge"
 //
 // Deploy: repo root = this file at api/index.js + package.json + vercel.json.
 const { MongoClient } = require("mongodb");
-const crypto = require("crypto");
 const dnsP = require("dns").promises;
 const tls = require("tls");
 
@@ -74,10 +74,28 @@ function stripImages(v) {
   return v;
 }
 
+function uriDiag(u) {
+  if (!u) return { present: false };
+  const m = u.match(/^([a-z0-9+]+):\/\/([^@]*)@(.*)$/i);
+  let username = "", passwordLength = 0, host = "", hasDbPath = false;
+  if (m) {
+    const ui = m[2];
+    const ci = ui.indexOf(":");
+    username = ci >= 0 ? ui.slice(0, ci) : ui;
+    passwordLength = ci >= 0 ? ui.length - ci - 1 : 0;
+    const rest = m[3];
+    const slash = rest.indexOf("/");
+    host = slash >= 0 ? rest.slice(0, slash) : rest;
+    hasDbPath = slash > 0;
+  }
+  return { present: true, length: u.length, startsSrv: /^mongodb\+srv:\/\//i.test(u), hasCredentials: !!m, username, passwordLength, host, hasDbPath, hasNewline: /[\r\n]/.test(u), hasSpace: /\s/.test(u) };
+}
+
 // Firebase Auth REST verification (accounts:lookup). Google's public cert
-// lists no longer carry securetoken signing keys, so the hosted service is
-// the reliable path. The web API key is a public project identifier (same
-// one shipped in the app); real security = token validity + UID allowlist.
+// lists + tokeninfo do not validate this project's tokens (proven ct372),
+// so the hosted service is the reliable path. The web API key is a public
+// project identifier (same one shipped in the app); real security =
+// token validity + UID allowlist.
 async function verifyFirebaseToken(token) {
   const apiKey = process.env.FIREBASE_API_KEY || "AIzaSyD5hdZhmDrEqjYFogZ2PgWbniELhsw3unQ";
   try {
@@ -107,23 +125,6 @@ async function upsertMany(coll, docs) {
   const ops = docs.map((d) => ({ updateOne: { filter: { _id: d._id }, update: { $set: d }, upsert: true } }));
   const r = await coll.bulkWrite(ops, { ordered: false });
   return (r.upsertedCount || 0) + (r.modifiedCount || 0) + (r.matchedCount || 0);
-}
-
-function uriDiag(u) {
-  if (!u) return { present: false };
-  const m = u.match(/^([a-z0-9+]+):\/\/([^@]*)@(.*)$/i);
-  let username = "", passwordLength = 0, host = "", hasDbPath = false;
-  if (m) {
-    const ui = m[2];
-    const ci = ui.indexOf(":");
-    username = ci >= 0 ? ui.slice(0, ci) : ui;
-    passwordLength = ci >= 0 ? ui.length - ci - 1 : 0;
-    const rest = m[3];
-    const slash = rest.indexOf("/");
-    host = slash >= 0 ? rest.slice(0, slash) : rest;
-    hasDbPath = slash > 0;
-  }
-  return { present: true, length: u.length, startsSrv: /^mongodb\+srv:\/\//i.test(u), hasCredentials: !!m, username, passwordLength, host, hasDbPath, hasNewline: /[\r\n]/.test(u), hasSpace: /\s/.test(u) };
 }
 
 async function probeAttempt(label, opts) {
@@ -156,6 +157,15 @@ async function mongoProbe() {
   attempts.push(await probeAttempt("sni-target", { host: target.name, port: target.port || 27017, servername: target.name }));
   attempts.push(await probeAttempt("tls12-host", { host: target.name, port: target.port || 27017, servername: host, minVersion: "TLSv1.2", maxVersion: "TLSv1.2" }));
   return { stage: "done", host, target: target.name, attempts };
+}
+
+async function replaceMessages(msgsColl, chatId, list) {
+  await msgsColl.deleteMany({ chatId });
+  if (list.length) {
+    const docs = list.map((m, i) => ({ _id: chatId + ":" + i + ":" + ((m && m.ts) || i), chatId, seq: i, ts: (m && m.ts) || 0, msg: stripImages(m) }));
+    for (let i = 0; i < docs.length; i += 500)
+      await msgsColl.insertMany(docs.slice(i, i + 500), { ordered: false });
+  }
 }
 
 async function handler(req, res) {
@@ -195,9 +205,32 @@ async function handler(req, res) {
 
     if (route === "stats" && req.method === "GET") {
       const counts = {};
-      for (const name of ["characters", "chats", "chatmessages", "library"])
+      for (const name of ["characters", "chats", "chatmessages", "library", "kvmeta"])
         counts[name] = await db.collection(name).countDocuments();
       return send(res, 200, { ok: true, counts });
+    }
+
+    // ---- meta kv: tiny JSON documents by key (bots index, legacy _all) ----
+    if (route === "meta") {
+      const coll = db.collection("kvmeta");
+      const key = rest[1] ? decodeURIComponent(rest[1]) : "";
+      if (!key) return send(res, 400, { ok: false, error: "missing_key" });
+      if (req.method === "GET") {
+        const d = await coll.findOne({ _id: key });
+        if (!d) return send(res, 404, { ok: false, error: "not_found" });
+        return send(res, 200, { ok: true, key: d._id, updatedAt: d.updatedAt || 0, data: d.data || {} });
+      }
+      if (req.method === "DELETE") {
+        await coll.deleteOne({ _id: key });
+        return send(res, 200, { ok: true, deleted: key });
+      }
+      if (req.method === "POST") {
+        const body = await readBody(req);
+        if (!body || body.data === undefined) return send(res, 400, { ok: false, error: "missing_data" });
+        await coll.updateOne({ _id: key }, { $set: { _id: key, updatedAt: body.updatedAt || now, data: stripImages(body.data) } }, { upsert: true });
+        return send(res, 200, { ok: true, key });
+      }
+      return send(res, 404, { ok: false, error: "no_route" });
     }
 
     // ---- characters: one doc per character ----
@@ -240,21 +273,38 @@ async function handler(req, res) {
       return send(res, 404, { ok: false, error: "no_route" });
     }
 
-    // ---- chats: one doc (meta+world) + one doc per message ----
+    // ---- chats: one doc (meta+world, shape single|split) + one doc per message ----
     if (route === "chats") {
       const chats = db.collection("chats");
       const msgs = db.collection("chatmessages");
       const id = rest[1] ? decodeURIComponent(rest[1]) : "";
+      if (req.method === "GET" && rest[1] === "bundle") {
+        const docs = await chats.find({}).toArray();
+        const entries = [];
+        for (const d of docs) {
+          const list = await msgs.find({ chatId: d._id }).sort({ seq: 1 }).toArray();
+          const messages = list.map((m) => m.msg);
+          const lastTs = messages.reduce((mx, m) => Math.max(mx, Number((m && m.ts) || 0)), 0);
+          const base = Object.assign({}, d.meta || {}, { world: d.world || null, worldUpdatedAt: Number(d.worldUpdatedAt || 0) });
+          if (d.shape === "single") {
+            entries.push(Object.assign({}, base, { messages, _tfSync: { kind: "chat-all", version: 3, syncedAt: d.updatedAt || now } }));
+          } else {
+            entries.push(Object.assign({}, base, { _tfSync: { kind: "chat-meta", version: 1, syncedAt: d.updatedAt || now } }));
+            entries.push({ charId: d._id, updatedAt: d.updatedAt || 0, messageCount: messages.length, lastTs, messages, _tfSync: { kind: "chat-body", version: 1, syncedAt: d.updatedAt || now } });
+          }
+        }
+        return send(res, 200, { ok: true, entries, hasMore: false });
+      }
       const isList = !rest[1] || rest[1] === "list";
       if (req.method === "GET" && isList) {
-        const docs = await chats.find({}, { projection: { _id: 1, updatedAt: 1, messageCount: 1 } }).toArray();
-        return send(res, 200, { ok: true, items: docs.map((d) => ({ id: d._id, updatedAt: d.updatedAt || 0, messageCount: d.messageCount || 0 })) });
+        const docs = await chats.find({}, { projection: { _id: 1, updatedAt: 1, messageCount: 1, shape: 1 } }).toArray();
+        return send(res, 200, { ok: true, items: docs.map((d) => ({ id: d._id, updatedAt: d.updatedAt || 0, messageCount: d.messageCount || 0, shape: d.shape || "split" })) });
       }
       if (req.method === "GET" && id && !isList) {
         const d = await chats.findOne({ _id: id });
         if (!d) return send(res, 404, { ok: false, error: "not_found" });
         const list = await msgs.find({ chatId: id }).sort({ seq: 1 }).toArray();
-        return send(res, 200, { ok: true, id: d._id, updatedAt: d.updatedAt || 0, meta: d.meta || {}, world: d.world || null, messages: list.map((m) => m.msg) });
+        return send(res, 200, { ok: true, id: d._id, updatedAt: d.updatedAt || 0, shape: d.shape || "split", meta: d.meta || {}, world: d.world || null, worldUpdatedAt: Number(d.worldUpdatedAt || 0), messages: list.map((m) => m.msg) });
       }
       if (req.method === "DELETE" && id) {
         await chats.deleteOne({ _id: id });
@@ -265,20 +315,29 @@ async function handler(req, res) {
         const body = await readBody(req);
         if (!body || !body.id) return send(res, 400, { ok: false, error: "missing_id" });
         const chatId = String(body.id);
-        const list = Array.isArray(body.messages) ? body.messages : [];
-        await chats.updateOne({ _id: chatId }, { $set: { _id: chatId, updatedAt: body.updatedAt || now, messageCount: list.length, meta: body.meta || {}, world: stripImages(body.world || null) } }, { upsert: true });
-        await msgs.deleteMany({ chatId });
-        if (list.length) {
-          const docs = list.map((m, i) => ({ _id: chatId + ":" + i + ":" + ((m && m.ts) || i), chatId, seq: i, ts: (m && m.ts) || 0, msg: stripImages(m) }));
-          for (let i = 0; i < docs.length; i += 500)
-            await msgs.insertMany(docs.slice(i, i + 500), { ordered: false });
+        const list = Array.isArray(body.messages) ? body.messages : null;
+        if (body.messagesOnly) {
+          const msgsOnly = list || [];
+          await replaceMessages(msgs, chatId, msgsOnly);
+          await chats.updateOne({ _id: chatId }, { $set: { _id: chatId, updatedAt: body.updatedAt || now, messageCount: msgsOnly.length, shape: "split" } }, { upsert: true });
+          return send(res, 200, { ok: true, id: chatId, messages: msgsOnly.length, shape: "split" });
         }
-        return send(res, 200, { ok: true, id: chatId, messages: list.length });
+        const upd = body.updatedAt || now;
+        if (list) {
+          await chats.updateOne({ _id: chatId }, { $set: { _id: chatId, updatedAt: upd, messageCount: list.length, shape: "single", meta: body.meta || {}, world: stripImages(body.world || null), worldUpdatedAt: Number(body.worldUpdatedAt || 0) } }, { upsert: true });
+          await replaceMessages(msgs, chatId, list);
+          return send(res, 200, { ok: true, id: chatId, messages: list.length, shape: "single" });
+        }
+        const setDoc = { _id: chatId, updatedAt: upd, shape: "split", meta: body.meta || {}, world: stripImages(body.world || null), worldUpdatedAt: Number(body.worldUpdatedAt || 0) };
+        if (body.meta && body.meta.messageCount !== undefined) setDoc.messageCount = Number(body.meta.messageCount || 0);
+        else if (body.messageCount !== undefined) setDoc.messageCount = Number(body.messageCount || 0);
+        await chats.updateOne({ _id: chatId }, { $set: setDoc }, { upsert: true });
+        return send(res, 200, { ok: true, id: chatId, shape: "split" });
       }
       return send(res, 404, { ok: false, error: "no_route" });
     }
 
-    // ---- library: one doc per entry ----
+    // ---- library: one doc per entry (+ a "_meta" doc for hidden/overrides) ----
     if (route === "library") {
       const coll = db.collection("library");
       const id = rest[1] ? decodeURIComponent(rest[1]) : "";

@@ -10,6 +10,7 @@
 //
 // Deploy: repo root = this file at api/index.js + package.json + vercel.json.
 const { MongoClient } = require("mongodb");
+const crypto = require("crypto");
 
 const DB_NAME = process.env.TF_DB_NAME || "tavernforge";
 const DROP_KEYS = new Set(["photoBlob", "image", "img", "sceneImage", "imageData", "dataUrl", "thumb", "thumbWebp"]);
@@ -19,7 +20,7 @@ function getDb() {
   if (!clientPromise) {
     const uri = process.env.MONGODB_URI;
     if (!uri) throw new Error("MONGODB_URI missing");
-    const client = new MongoClient(uri, { maxPoolSize: 5, serverSelectionTimeoutMS: 8000, connectTimeoutMS: 8000 });
+    const client = new MongoClient(uri, { maxPoolSize: 5, serverSelectionTimeoutMS: 8000, connectTimeoutMS: 8000, family: 4 });
     clientPromise = client.connect().then(() => client.db(DB_NAME));
   }
   return clientPromise;
@@ -71,16 +72,48 @@ function stripImages(v) {
   return v;
 }
 
+let certsCache = null;
+async function verifyFirebaseToken(token) {
+  const parts = token.split(".");
+  if (parts.length !== 3) return null;
+  let header, payload;
+  try {
+    header = JSON.parse(Buffer.from(parts[0], "base64url").toString("utf8"));
+    payload = JSON.parse(Buffer.from(parts[1], "base64url").toString("utf8"));
+  } catch (e) { return null; }
+  if (header.alg !== "RS256" || !header.kid) return null;
+  const now = Math.floor(Date.now() / 1000);
+  if (!payload.exp || payload.exp <= now) return null;
+  if (payload.iat && payload.iat > now + 300) return null;
+  if (!/^https:\/\/securetoken\.google\.com\/.+/.test(payload.iss || "")) return null;
+  if (!certsCache || certsCache.expiresAt < Date.now()) {
+    const r = await fetch("https://www.googleapis.com/oauth2/v3/certs");
+    if (!r.ok) return null;
+    const j = await r.json();
+    const map = new Map();
+    for (const k of j.keys) { try { map.set(k.kid, crypto.createPublicKey({ key: k, format: "jwk" })); } catch (e) {} }
+    const cc = r.headers.get("cache-control") || "";
+    const m = cc.match(/max-age=(\d+)/);
+    certsCache = { keys: map, expiresAt: Date.now() + (m ? parseInt(m[1], 10) * 1000 : 3600e3) };
+  }
+  const key = certsCache.keys.get(header.kid);
+  if (!key) return null;
+  const verifier = crypto.createVerify("RSA-SHA256");
+  verifier.update(parts[0] + "." + parts[1]);
+  verifier.end();
+  if (!verifier.verify(key, Buffer.from(parts[2], "base64url"))) return null;
+  return payload.sub || null;
+}
+
 async function authUid(req) {
   const h = req.headers.authorization || "";
   const token = h.indexOf("Bearer ") === 0 ? h.slice(7) : "";
   if (!token) return null;
   try {
-    const r = await fetch("https://oauth2.googleapis.com/tokeninfo?id_token=" + encodeURIComponent(token));
-    if (!r.ok) return null;
-    const j = await r.json();
+    const sub = await verifyFirebaseToken(token);
+    if (!sub) return null;
     const allowed = (process.env.ALLOWED_UIDS || "").split(",").map((s) => s.trim()).filter(Boolean);
-    return allowed.indexOf(j.sub) !== -1 ? j.sub : null;
+    return allowed.indexOf(sub) !== -1 ? sub : null;
   } catch (e) {
     return null;
   }
@@ -132,15 +165,9 @@ async function handler(req, res) {
       const tok = h.indexOf("Bearer ") === 0 ? h.slice(7) : "";
       if (tok) {
         try {
-          const r = await fetch("https://oauth2.googleapis.com/tokeninfo?id_token=" + encodeURIComponent(tok));
-          out.tokeninfo = { status: r.status };
-          if (r.ok) {
-            const j = await r.json();
-            out.tokeninfo.subLength = (j.sub || "").length;
-            out.tokeninfo.subPrefix6 = (j.sub || "").slice(0, 6);
-            out.tokeninfo.inAllowed = allowed.indexOf(j.sub) !== -1;
-          }
-        } catch (e) { out.tokeninfo = { error: String((e && e.message) || e) }; }
+          const sub = await verifyFirebaseToken(tok);
+          out.authCheck = { verified: !!sub, subLength: sub ? sub.length : 0, subPrefix6: sub ? sub.slice(0, 6) : "", inAllowed: sub ? allowed.indexOf(sub) !== -1 : false };
+        } catch (e) { out.authCheck = { error: String((e && e.message) || e) }; }
       }
       return send(res, 200, out);
     }

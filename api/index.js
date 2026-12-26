@@ -72,37 +72,18 @@ function stripImages(v) {
   return v;
 }
 
-let certsCache = null;
+// Firebase Auth REST verification (accounts:lookup). Google's public cert
+// lists no longer carry securetoken signing keys, so the hosted service is
+// the reliable path. The web API key is a public project identifier (same
+// one shipped in the app); real security = token validity + UID allowlist.
 async function verifyFirebaseToken(token) {
-  const parts = token.split(".");
-  if (parts.length !== 3) return null;
-  let header, payload;
+  const apiKey = process.env.FIREBASE_API_KEY || "AIzaSyD5hdZhmDrEqjYFogZ2PgWbniELhsw3unQ";
   try {
-    header = JSON.parse(Buffer.from(parts[0], "base64url").toString("utf8"));
-    payload = JSON.parse(Buffer.from(parts[1], "base64url").toString("utf8"));
-  } catch (e) { return null; }
-  if (header.alg !== "RS256" || !header.kid) return null;
-  const now = Math.floor(Date.now() / 1000);
-  if (!payload.exp || payload.exp <= now) return null;
-  if (payload.iat && payload.iat > now + 300) return null;
-  if (!/^https:\/\/securetoken\.google\.com\/.+/.test(payload.iss || "")) return null;
-  if (!certsCache || certsCache.expiresAt < Date.now()) {
-    const r = await fetch("https://www.googleapis.com/robot/v1/metadata/x509/securetoken.google.com");
+    const r = await fetch("https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=" + encodeURIComponent(apiKey), { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ idToken: token }) });
     if (!r.ok) return null;
     const j = await r.json();
-    const map = new Map();
-    for (const kid of Object.keys(j)) { try { map.set(kid, new crypto.X509Certificate(j[kid]).publicKey); } catch (e) {} }
-    const cc = r.headers.get("cache-control") || "";
-    const m = cc.match(/max-age=(\d+)/);
-    certsCache = { keys: map, expiresAt: Date.now() + (m ? parseInt(m[1], 10) * 1000 : 3600e3) };
-  }
-  const key = certsCache.keys.get(header.kid);
-  if (!key) return null;
-  const verifier = crypto.createVerify("RSA-SHA256");
-  verifier.update(parts[0] + "." + parts[1]);
-  verifier.end();
-  if (!verifier.verify(key, Buffer.from(parts[2], "base64url"))) return null;
-  return payload.sub || null;
+    return (j && j.users && j.users[0] && j.users[0].localId) || null;
+  } catch (e) { return null; }
 }
 
 async function authUid(req) {

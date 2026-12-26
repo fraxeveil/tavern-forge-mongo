@@ -23,7 +23,7 @@ function getDb() {
     const uri = process.env.MONGODB_URI;
     if (!uri) throw new Error("MONGODB_URI missing");
     const client = new MongoClient(uri, { maxPoolSize: 5, serverSelectionTimeoutMS: 8000, connectTimeoutMS: 8000, family: 4 });
-    clientPromise = client.connect().then(() => client.db(DB_NAME));
+    clientPromise = client.connect().then(() => client.db(DB_NAME)).catch((e) => { clientPromise = null; throw e; });
   }
   return clientPromise;
 }
@@ -126,6 +126,22 @@ function uriDiag(u) {
   return { present: true, length: u.length, startsSrv: /^mongodb\+srv:\/\//i.test(u), hasCredentials: !!m, username, passwordLength, host, hasDbPath, hasNewline: /[\r\n]/.test(u), hasSpace: /\s/.test(u) };
 }
 
+async function probeAttempt(label, opts) {
+  return await new Promise((resolve) => {
+    let done = false;
+    const finish = (o) => { if (!done) { done = true; resolve(Object.assign({ variant: label }, o)); } };
+    const sock = tls.connect(Object.assign({ timeout: 8000 }, opts), () => {
+      try {
+        const cert = sock.getPeerCertificate();
+        finish({ stage: "tls-ok", authorized: sock.authorized, protocol: sock.getProtocol(), certCN: cert && cert.subject && cert.subject.CN });
+      } catch (e) { finish({ stage: "tls-ok-nocert" }); }
+      try { sock.end(); } catch (e) {}
+    });
+    sock.on("error", (e) => finish({ stage: "tls-error", code: e.code, message: String(e.message).slice(0, 160) }));
+    sock.on("timeout", () => { try { sock.destroy(); } catch (e) {} finish({ stage: "timeout" }); });
+  });
+}
+
 async function mongoProbe() {
   const uri = process.env.MONGODB_URI || "";
   const m = uri.match(/^mongodb\+srv:\/\/([^@]*)@([^/?]+)/i);
@@ -135,19 +151,11 @@ async function mongoProbe() {
   try { srvs = await dnsP.resolveSrv("_mongodb._tcp." + host); } catch (e) { return { stage: "srv-dns-failed", host, error: String((e && e.code) || (e && e.message) || e) }; }
   if (!srvs || !srvs.length) return { stage: "srv-empty", host };
   const target = srvs[0];
-  return await new Promise((resolve) => {
-    let done = false;
-    const finish = (o) => { if (!done) { done = true; resolve(o); } };
-    const sock = tls.connect({ host: target.name, port: target.port || 27017, servername: host, timeout: 8000 }, () => {
-      try {
-        const cert = sock.getPeerCertificate();
-        finish({ stage: "tls-ok", host, target: target.name, authorized: sock.authorized, protocol: sock.getProtocol(), certCN: cert && cert.subject && cert.subject.CN });
-      } catch (e) { finish({ stage: "tls-ok-nocert", host, target: target.name }); }
-      try { sock.end(); } catch (e) {}
-    });
-    sock.on("error", (e) => finish({ stage: "tls-error", host, target: target.name, code: e.code, message: String(e.message).slice(0, 220) }));
-    sock.on("timeout", () => { try { sock.destroy(); } catch (e) {} finish({ stage: "timeout", host, target: target.name }); });
-  });
+  const attempts = [];
+  attempts.push(await probeAttempt("sni-host", { host: target.name, port: target.port || 27017, servername: host }));
+  attempts.push(await probeAttempt("sni-target", { host: target.name, port: target.port || 27017, servername: target.name }));
+  attempts.push(await probeAttempt("tls12-host", { host: target.name, port: target.port || 27017, servername: host, minVersion: "TLSv1.2", maxVersion: "TLSv1.2" }));
+  return { stage: "done", host, target: target.name, attempts };
 }
 
 async function handler(req, res) {

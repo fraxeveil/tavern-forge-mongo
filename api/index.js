@@ -204,11 +204,12 @@ async function handler(req, res) {
     if (route === "characters") {
       const coll = db.collection("characters");
       const id = rest[1] ? decodeURIComponent(rest[1]) : "";
-      if (req.method === "GET" && !id) {
+      const isList = !rest[1] || rest[1] === "list";
+      if (req.method === "GET" && isList) {
         const docs = await coll.find({}, { projection: { _id: 1, updatedAt: 1, name: 1 } }).toArray();
         return send(res, 200, { ok: true, items: docs.map((d) => ({ id: d._id, updatedAt: d.updatedAt || 0, name: d.name || "", picCode: d.picCode || "" })) });
       }
-      if (req.method === "GET" && id) {
+      if (req.method === "GET" && id && !isList) {
         const d = await coll.findOne({ _id: id });
         if (!d) return send(res, 404, { ok: false, error: "not_found" });
         return send(res, 200, { ok: true, id: d._id, updatedAt: d.updatedAt || 0, data: d.data || {} });
@@ -244,11 +245,12 @@ async function handler(req, res) {
       const chats = db.collection("chats");
       const msgs = db.collection("chatmessages");
       const id = rest[1] ? decodeURIComponent(rest[1]) : "";
-      if (req.method === "GET" && !id) {
+      const isList = !rest[1] || rest[1] === "list";
+      if (req.method === "GET" && isList) {
         const docs = await chats.find({}, { projection: { _id: 1, updatedAt: 1, messageCount: 1 } }).toArray();
         return send(res, 200, { ok: true, items: docs.map((d) => ({ id: d._id, updatedAt: d.updatedAt || 0, messageCount: d.messageCount || 0 })) });
       }
-      if (req.method === "GET" && id) {
+      if (req.method === "GET" && id && !isList) {
         const d = await chats.findOne({ _id: id });
         if (!d) return send(res, 404, { ok: false, error: "not_found" });
         const list = await msgs.find({ chatId: id }).sort({ seq: 1 }).toArray();
@@ -280,11 +282,12 @@ async function handler(req, res) {
     if (route === "library") {
       const coll = db.collection("library");
       const id = rest[1] ? decodeURIComponent(rest[1]) : "";
-      if (req.method === "GET" && !id) {
+      const isList = !rest[1] || rest[1] === "list";
+      if (req.method === "GET" && isList) {
         const docs = await coll.find({}, { projection: { _id: 1, updatedAt: 1, name: 1 } }).toArray();
         return send(res, 200, { ok: true, items: docs.map((d) => ({ id: d._id, updatedAt: d.updatedAt || 0, name: d.name || "" })) });
       }
-      if (req.method === "GET" && id) {
+      if (req.method === "GET" && id && !isList) {
         const d = await coll.findOne({ _id: id });
         if (!d) return send(res, 404, { ok: false, error: "not_found" });
         return send(res, 200, { ok: true, id: d._id, updatedAt: d.updatedAt || 0, data: d.data || {} });

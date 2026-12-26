@@ -263,6 +263,169 @@ async function handler(req, res) {
         const n = await upsertMany(coll, docs);
         return send(res, 200, { ok: true, upserted: n, total: docs.length });
       }
+      // v10 (ct411): bulk character delete — ONE request deletes many docs.
+      // Safety: only the exact ids sent by the app (its own tombstones) can
+      // match; picCodes are read back from THOSE docs only, so the app can
+      // delete exactly those R2 pictures and nothing else.
+      if (req.method === "POST" && rest[1] === "bulk-delete") {
+        const body = await readBody(req);
+        const rawIds = body && Array.isArray(body.ids) ? body.ids : [];
+        const ids = [...new Set(rawIds.filter((x) => typeof x === "string" && x).map(String))].slice(0, 500);
+        if (!ids.length) return send(res, 400, { ok: false, error: "missing_ids" });
+        const found = await coll.find({ _id: { $in: ids } }, { projection: { _id: 1, picCode: 1 } }).toArray();
+        const picCodes = [...new Set(found.map((d) => d.picCode).filter((pc) => typeof pc === "string" && /^[a-f0-9]{32}$/.test(pc)))];
+        const del = await coll.deleteMany({ _id: { $in: ids } });
+        return send(res, 200, { ok: true, deletedCount: del.deletedCount || 0, foundIds: found.map((d) => d._id), picCodes });
+      }
+      if (req.method === "POST" && rest[1] === "upsert") {
+        const body = await readBody(req);
+        if (!body || !body.id) return send(res, 400, { ok: false, error: "missing_id" });
+        const data = stripImages(body.data || {});
+        await coll.updateOne({ _id: String(body.id) }, { $set: { _id: String(body.id), name: data.name || "", picCode: data.picCode || "", updatedAt: body.updatedAt || now, data } }, { upsert: true });
+        return send(res, 200, { ok: true, id: String(body.id) });
+      }
+      return send(res, 404, { ok: false, error: "no_route" });
+    }
+
+    // ---- chats: one doc (meta+world, shape single|split) + one doc per message ----
+    if (route === "chats") {
+      const chats = db.collection("chats");
+      const msgs = db.collection("chatmessages");
+      const id = rest[1] ? decodeURIComponent(rest[1]) : "";
+      if (req.method === "GET" && rest[1] === "bundle") {
+        const docs = await chats.find({}).toArray();
+        const entries = [];
+        for (const d of docs) {
+          const list = await msgs.find({ chatId: d._id }).sort({ seq: 1 }).toArray();
+          const messages = list.map((m) => m.msg);
+          const lastTs = messages.reduce((mx, m) => Math.max(mx, Number((m && m.ts) || 0)), 0);
+          const base = Object.assign({}, d.meta || {}, { world: d.world || null, worldUpdatedAt: Number(d.worldUpdatedAt || 0) });
+          if (d.shape === "single") {
+            entries.push(Object.assign({}, base, { messages, _tfSync: { kind: "chat-all", version: 3, syncedAt: d.updatedAt || now } }));
+          } else {
+            entries.push(Object.assign({}, base, { _tfSync: { kind: "chat-meta", version: 1, syncedAt: d.updatedAt || now } }));
+            entries.push({ charId: d._id, updatedAt: d.updatedAt || 0, messageCount: messages.length, lastTs, messages, _tfSync: { kind: "chat-body", version: 1, syncedAt: d.updatedAt || now } });
+          }
+        }
+        return send(res, 200, { ok: true, entries, hasMore: false });
+      }
+      const isList = !rest[1] || rest[1] === "list";
+      if (req.method === "GET" && isList) {
+        const docs = await chats.find({}, { projection: { _id: 1, updatedAt: 1, messageCount: 1, shape: 1 } }).toArray();
+        return send(res, 200, { ok: true, items: docs.map((d) => ({ id: d._id, updatedAt: d.updatedAt || 0, messageCount: d.messageCount || 0, shape: d.shape || "split" })) });
+      }
+      if (req.method === "GET" && id && !isList) {
+        const d = await chats.findOne({ _id: id });
+        if (!d) return send(res, 404, { ok: false, error: "not_found" });
+        const list = await msgs.find({ chatId: id }).sort({ seq: 1 }).toArray();
+        return send(res, 200, { ok: true, id: d._id, updatedAt: d.updatedAt || 0, shape: d.shape || "split", meta: d.meta || {}, world: d.world || null, worldUpdatedAt: Number(d.worldUpdatedAt || 0), messages: list.map((m) => m.msg) });
+      }
+      if (req.method === "DELETE" && id) {
+        await chats.deleteOne({ _id: id });
+        await msgs.deleteMany({ chatId: id });
+        return send(res, 200, { ok: true, deleted: id });
+      }
+      if (req.method === "POST" && rest[1] === "upsert") {
+        const body = await readBody(req);
+        if (!body || !body.id) return send(res, 400, { ok: false, error: "missing_id" });
+        const chatId = String(body.id);
+        const list = Array.isArray(body.messages) ? body.messages : null;
+        if (body.messagesOnly) {
+          const msgsOnly = list || [];
+          await replaceMessages(msgs, chatId, msgsOnly);
+          await chats.updateOne({ _id: chatId }, { $set: { _id: chatId, updatedAt: body.updatedAt || now, messageCount: msgsOnly.length, shape: "split" } }, { upsert: true });
+          return send(res, 200, { ok: true, id: chatId, messages: msgsOnly.length, shape: "split" });
+        }
+        const upd = body.updatedAt || now;
+        if (list) {
+          await chats.updateOne({ _id: chatId }, { $set: { _id: chatId, updatedAt: upd, messageCount: list.length, shape: "single", meta: body.meta || {}, world: stripImages(body.world || null), worldUpdatedAt: Number(body.worldUpdatedAt || 0) } }, { upsert: true });
+          await replaceMessages(msgs, chatId, list);
+          return send(res, 200, { ok: true, id: chatId, messages: list.length, shape: "single" });
+        }
+        const setDoc = { _id: chatId, updatedAt: upd, shape: "split", meta: body.meta || {}, world: stripImages(body.world || null), worldUpdatedAt: Number(body.worldUpdatedAt || 0) };
+        if (body.meta && body.meta.messageCount !== undefined) setDoc.messageCount = Number(body.meta.messageCount || 0);
+        else if (body.messageCount !== undefined) setDoc.messageCount = Number(body.messageCount || 0);
+        await chats.updateOne({ _id: chatId }, { $set: setDoc }, { upsert: true });
+        return send(res, 200, { ok: true, id: chatId, shape: "split" });
+      }
+      return send(res, 404, { ok: false, error: "no_route" });
+    }
+
+    // ---- library: one doc per entry (+ a "_meta" doc for hidden/overrides) ----
+    if (route === "library") {
+      const coll = db.collection("library");
+      const id = rest[1] ? decodeURIComponent(rest[1]) : "";
+      const isList = !rest[1] || rest[1] === "list";
+      if (req.method === "GET" && isList) {
+        const docs = await coll.find({}, { projection: { _id: 1, updatedAt: 1, name: 1 } }).toArray();
+        return send(res, 200, { ok: true, items: docs.map((d) => ({ id: d._id, updatedAt: d.updatedAt || 0, name: d.name || "" })) });
+      }
+      if (req.method === "GET" && id && !isList) {
+        const d = await coll.findOne({ _id: id });
+        if (!d) return send(res, 404, { ok: false, error: "not_found" });
+        return send(res, 200, { ok: true, id: d._id, updatedAt: d.updatedAt || 0, data: d.data || {} });
+      }
+      if (req.method === "DELETE" && id) {
+        await coll.deleteOne({ _id: id });
+        return send(res, 200, { ok: true, deleted: id });
+      }
+      if (req.method === "POST" && rest[1] === "bulk") {
+        const body = await readBody(req);
+        const list = (body && Array.isArray(body.docs)) ? body.docs : [];
+        const docs = [];
+        for (const it of list) {
+          if (!it || !it.id) continue;
+          const data = stripImages(it.data || {});
+          docs.push({ _id: String(it.id), name: data.name || it.name || "", updatedAt: it.updatedAt || now, data });
+        }
+        const n = await upsertMany(coll, docs);
+        return send(res, 200, { ok: true, upserted: n, total: docs.length });
+      }
+      if ({ ok: true, key: d._id, updatedAt: d.updatedAt || 0, data: d.data || {} });
+      }
+      if (req.method === "DELETE") {
+        await coll.deleteOne({ _id: key });
+        return send(res, 200, { ok: true, deleted: key });
+      }
+      if (req.method === "POST") {
+        const body = await readBody(req);
+        if (!body || body.data === undefined) return send(res, 400, { ok: false, error: "missing_data" });
+        await coll.updateOne({ _id: key }, { $set: { _id: key, updatedAt: body.updatedAt || now, data: stripImages(body.data) } }, { upsert: true });
+        return send(res, 200, { ok: true, key });
+      }
+      return send(res, 404, { ok: false, error: "no_route" });
+    }
+
+    // ---- characters: one doc per character ----
+    if (route === "characters") {
+      const coll = db.collection("characters");
+      const id = rest[1] ? decodeURIComponent(rest[1]) : "";
+      const isList = !rest[1] || rest[1] === "list";
+      if (req.method === "GET" && isList) {
+        const docs = await coll.find({}, { projection: { _id: 1, updatedAt: 1, name: 1 } }).toArray();
+        return send(res, 200, { ok: true, items: docs.map((d) => ({ id: d._id, updatedAt: d.updatedAt || 0, name: d.name || "", picCode: d.picCode || "" })) });
+      }
+      if (req.method === "GET" && id && !isList) {
+        const d = await coll.findOne({ _id: id });
+        if (!d) return send(res, 404, { ok: false, error: "not_found" });
+        return send(res, 200, { ok: true, id: d._id, updatedAt: d.updatedAt || 0, data: d.data || {} });
+      }
+      if (req.method === "DELETE" && id) {
+        await coll.deleteOne({ _id: id });
+        return send(res, 200, { ok: true, deleted: id });
+      }
+      if (req.method === "POST" && rest[1] === "bulk") {
+        const body = await readBody(req);
+        const list = (body && Array.isArray(body.docs)) ? body.docs : [];
+        const docs = [];
+        for (const it of list) {
+          if (!it || !it.id) continue;
+          const data = stripImages(it.data || {});
+          docs.push({ _id: String(it.id), name: data.name || it.name || "", picCode: data.picCode || "", updatedAt: it.updatedAt || now, data });
+        }
+        const n = await upsertMany(coll, docs);
+        return send(res, 200, { ok: true, upserted: n, total: docs.length });
+      }
       if (req.method === "POST" && rest[1] === "upsert") {
         const body = await readBody(req);
         if (!body || !body.id) return send(res, 400, { ok: false, error: "missing_id" });

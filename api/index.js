@@ -8,6 +8,8 @@
 //   ALLOWED_UIDS   comma-separated Firebase UIDs allowed to call (just his)
 //   FIREBASE_API_KEY  optional override for the embedded public web key
 //   TF_DB_NAME     optional, default "tavernforge"
+//   AI_GATEWAY_API_KEY  Vercel AI Gateway key for /api/tts (fish-audio/s3-pro-free; preferred)
+//   FISH_API_KEY        Fish Audio key fallback for /api/tts (s3-pro-free direct SSE)
 //
 // Deploy: repo root = this file at api/index.js + package.json + vercel.json.
 const { MongoClient } = require("mongodb");
@@ -200,6 +202,157 @@ async function handler(req, res) {
 
     const uid = await authUid(req);
     if (!uid) return send(res, 401, { ok: false, error: "unauthorized" });
+
+    // ---- S3 Pro Free TTS: Vercel AI Gateway (preferred) or Fish SSE passthrough ----
+    if (route === "tts" && req.method === "POST") {
+      const gwKey = process.env.AI_GATEWAY_API_KEY;
+      const fishKey = process.env.FISH_API_KEY;
+      if (!gwKey && !fishKey) return send(res, 503, { ok: false, error: "AI_GATEWAY_API_KEY or FISH_API_KEY not configured" });
+      const body = await readBody(req);
+      if (!body || typeof body.text !== "string" || !body.text.trim()) return send(res, 400, { ok: false, error: "missing_text" });
+      const text = body.text.trim().slice(0, 6000);
+      const voice = typeof body.reference_id === "string" && /^[a-zA-Z0-9_-]{8,80}$/.test(body.reference_id) ? body.reference_id : "";
+      const language = typeof body.language === "string" && /^[a-z]{2}(?:-[A-Za-z]{2})?$/.test(body.language) ? body.language : "";
+
+      // Vercel AI Gateway REST speech endpoint: POST /v4/ai/speech-model
+      // Browser CORS rejects its required ai-* headers, so call it server-side.
+      // Returns JSON { audio: "<base64 mp3>", warnings: [] } (no word timestamps).
+      if (gwKey) {
+        const gwBody = { text, outputFormat: "mp3" };
+        if (voice) gwBody.voice = voice;
+        if (language) gwBody.language = language;
+        let up;
+        try {
+          up = await fetch("https://ai-gateway.vercel.sh/v4/ai/speech-model", {
+            method: "POST",
+            headers: {
+              Authorization: "Bearer " + gwKey,
+              "ai-gateway-protocol-version": "0.0.1",
+              "ai-speech-model-specification-version": "4",
+              "ai-model-id": "fish-audio/s3-pro-free",
+              "Content-Type": "application/json"
+            },
+            body: JSON.stringify(gwBody)
+          });
+        } catch (e) {
+          return send(res, 502, { ok: false, error: "gateway_unreachable", detail: String((e && e.message) || e).slice(0, 200) });
+        }
+        if (!up.ok) {
+          const detail = await up.text().catch(() => "");
+          return send(res, up.status || 502, { ok: false, error: "ai_gateway_upstream", status: up.status, detail: detail.slice(0, 300) });
+        }
+        let j = null;
+        try { j = await up.json(); } catch (e) { return send(res, 502, { ok: false, error: "ai_gateway_bad_json" }); }
+        if (!j || typeof j.audio !== "string" || !j.audio) return send(res, 502, { ok: false, error: "ai_gateway_no_audio" });
+        let raw;
+        try { raw = Buffer.from(j.audio, "base64"); } catch (e) { return send(res, 502, { ok: false, error: "ai_gateway_bad_audio" }); }
+        if (!raw.length) return send(res, 502, { ok: false, error: "ai_gateway_no_audio" });
+        cors(res);
+        res.statusCode = 200;
+        res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
+        res.setHeader("Cache-Control", "no-cache, no-transform");
+        res.setHeader("X-Accel-Buffering", "no");
+        if (res.flushHeaders) res.flushHeaders();
+        // AI Gateway returns the whole MP3 at once; relay it as multiple SSE
+        // chunks so the browser's progressive audio player works the same way
+        // as Direct Fish / OpenRouter. This is delivery chunking, not earlier TTS.
+        const CHUNK = 16 * 1024;
+        for (let i = 0; i < raw.length; i += CHUNK) {
+          const frame = { audio_base64: raw.subarray(i, i + CHUNK).toString("base64"), source: "ai-gateway" };
+          if (i === 0 && Array.isArray(j.warnings) && j.warnings.length) frame.warnings = j.warnings.slice(0, 5);
+          res.write("data: " + JSON.stringify(frame) + "\n\n");
+        }
+        res.write("data: [DONE]\n\n");
+        try { res.end(); } catch (e) {}
+        return;
+      }
+
+      // Fallback: direct Fish Audio SSE stream with word timestamps.
+      const key = fishKey;
+      const upBody = {
+        text,
+        format: body.format === "wav" ? "wav" : "mp3",
+        normalize: false,
+        latency: body.latency === "low" ? "low" : "balanced",
+        stream: true
+      };
+      if (upBody.format === "mp3") upBody.mp3_bitrate = 64;
+      if (voice) upBody.reference_id = voice;
+      if (language) upBody.language = language;
+
+      let up;
+      try {
+        up = await fetch("https://api.fish.audio/v1/tts/stream/with-timestamp", {
+          method: "POST",
+          headers: { Authorization: "Bearer " + key, "Content-Type": "application/json", model: "s3-pro-free" },
+          body: JSON.stringify(upBody)
+        });
+      } catch (e) {
+        return send(res, 502, { ok: false, error: "fish_unreachable", detail: String((e && e.message) || e).slice(0, 200) });
+      }
+      if (!up.ok || !up.body) {
+        const detail = await up.text().catch(() => "");
+        return send(res, up.status || 502, { ok: false, error: "fish_upstream", status: up.status, detail: detail.slice(0, 300) });
+      }
+      cors(res);
+      res.statusCode = 200;
+      res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
+      res.setHeader("Cache-Control", "no-cache, no-transform");
+      res.setHeader("X-Accel-Buffering", "no");
+      if (res.flushHeaders) res.flushHeaders();
+      const rd = up.body.getReader(), dec = new TextDecoder();
+      let buf = "", ended = false;
+      const write = (s) => { try { res.write(s); } catch (e) { ended = true; } };
+      const handleLine = (line) => {
+        if (ended) return;
+        line = line.replace(/\r$/, "");
+        if (!line.startsWith("data:")) return;
+        const data = line.slice(5).trim();
+        if (!data || data === "[DONE]") return;
+        let j;
+        try { j = JSON.parse(data); } catch (e) { return; }
+        if (j && (j.error || j.type === "error")) {
+          ended = true;
+          write("data: " + JSON.stringify({ error: (j.error && (j.error.message || j.error)) || "fish_stream_error" }) + "\n\n");
+          try { res.end(); } catch (e) {}
+          return;
+        }
+        if (j && j.audio_base64) {
+          const frame = { audio_base64: j.audio_base64 };
+          if (j.alignment) frame.alignment = j.alignment;
+          if (j.segments) frame.segments = j.segments;
+          if (j.chunk_audio_offset_sec !== undefined) frame.chunk_audio_offset_sec = j.chunk_audio_offset_sec;
+          if (j.chunk_seq !== undefined) frame.chunk_seq = j.chunk_seq;
+          if (j.audio_duration !== undefined) frame.audio_duration = j.audio_duration;
+          write("data: " + JSON.stringify(frame) + "\n\n");
+        }
+      };
+      try {
+        for (;;) {
+          const r = await rd.read();
+          if (r.done) break;
+          buf += dec.decode(r.value, { stream: true });
+          const lines = buf.split("\n");
+          buf = lines.pop();
+          for (let i = 0; i < lines.length; i++) handleLine(lines[i]);
+        }
+        buf += dec.decode();
+        if (buf.trim()) handleLine(buf);
+      } catch (e) {
+        if (!ended) {
+          ended = true;
+          write("data: " + JSON.stringify({ error: String((e && e.message) || e) }) + "\n\n");
+        }
+      }
+      if (!ended) {
+        ended = true;
+        write("data: [DONE]\n\n");
+      }
+      try { res.end(); } catch (e) {}
+      try { rd.releaseLock(); } catch (e) {}
+      return;
+    }
+
     const db = await getDb();
     const now = Date.now();
 
@@ -393,6 +546,7 @@ async function handler(req, res) {
 
     return send(res, 404, { ok: false, error: "no_route" });
   } catch (e) {
+    if (res.headersSent) { try { res.end(); } catch (e2) {} return; }
     const msg = (e && e.message) || "server_error";
     return send(res, msg === "body_too_big" ? 413 : 500, { ok: false, error: msg });
   }
